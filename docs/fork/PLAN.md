@@ -247,8 +247,9 @@ with real clients.
 ### Phase 1 — Access-credential mode (≈1–2 weeks; independent of Phase 0's outcome)
 - [x] `--auth access-credential` (config `AUTH_MODE=access-credential`): skip the PAM check;
       IronRDP `Credentials` come from the access credential. Default stays `account`.
-      *(Branch `feat/access-credential` 7938703, rebased 2026-11-27 onto upstream f5ffcb3
-      (v0.12.0); earlier e461812 on 132ebdf, first cut 033b5ad off f46bfd9. Plus a
+      *(Branch `feat/access-credential` bd122dc, rebased 2026-12-09 onto upstream 762d4c1
+      (v0.17.0); earlier 7938703 on f5ffcb3, e461812 on 132ebdf, first cut 033b5ad off
+      f46bfd9. Plus a
       `CredentialValidator` against the current secret: see §11, session 2.)*
 - [x] `macrdp credential rotate|show-username|status`; random secret shown once; Keychain item
       separate from anything the account-password flow uses. *(Service `macrdp-access`;
@@ -272,9 +273,15 @@ with real clients.
       releases" convention from upstream's `CLAUDE.md`. *(README, configuration, cli,
       features, architecture, gotchas, known-quirks, config.env.example. "Recent releases" is
       updated at a release cut, so not in this PR.)*
+- [ ] Open the upstream issue first: upstream's CONTRIBUTING.md (2026-12-04) asks for an issue
+      describing the approach before any feature PR. Draft:
+      `docs/fork/upstream-issue-access-credential.md`, posted only once John-Michael approves it.
 - [ ] Open the upstream PR. *(Only after John-Michael reviews and approves it. CI runs on a
       fork-internal draft, jm2/macrdp#1 (base `jm2:main` == upstream `main`), opened
-      2026-11-27; it is not for merging.)*
+      2026-11-27; it is not for merging. The fork's Actions have never run: workflows need
+      enabling once at github.com/jm2/macrdp/actions. CONTRIBUTING.md also wants the PR
+      description as Issue / Steps / Expected / Actual / Fix / Testing, naming untested clients,
+      and the checks run with `--locked`.)*
 - **DoD:** a fresh install in this mode never asks for or stores the Mac password, and a remote
   user unlocks via the real lock screen.
 
@@ -392,8 +399,9 @@ What's left is testing and filling upstream's own gaps, coordinated with the mai
   login screen and unlocked by typing. Phase 1's DoD ("a remote user unlocks via the real lock
   screen") needs both cases checked live, per primary mode. Upstream has since shipped
   `--main-display-while-connected` (#304, v0.12.0), which makes the virtual display main while
-  a client is connected; with it the lock screen should draw on the display the client sees.
-  Check that live: it would be the cleanest unlock path for access-credential mode.
+  a client is connected; with it the lock screen should draw on the display the client sees
+  (upstream's `config.env.example`, v0.17.0: "a lock started at the Mac draws on the virtual
+  display"). Check that live: it would be the cleanest unlock path for access-credential mode.
 - **Rebasing onto upstream can merge new password uses silently.** v0.11.x added a fourth
   `spawn_primary_overlay_watcher` call taking `Arc::clone(&password)`; git merged it cleanly,
   but in access-credential mode that value is the access secret. Fixed in e461812 (it takes
@@ -425,6 +433,8 @@ What's left is testing and filling upstream's own gaps, coordinated with the mai
   auto-healed. Clients without AVC already fall back to bitmaps per connection. Upstream
   flipped network auto-detect to default-on in #293 (2026-11-25), so a default-on H.264
   proposal is plausible; another item for John-Michael's upstream list, with the 3389 one.
+  **Done upstream:** v0.15.0 serves H.264 by default (#353, 2026-12-05, by rophy); `--no-h264`
+  opts out.
 - **The macOS Application Firewall holds a new ad-hoc macrdp's connections until someone
   answers its prompt.** With the firewall on, the first inbound connection to a freshly
   installed ad-hoc `macrdp.app` raised "accept incoming network connections?", and the
@@ -448,6 +458,30 @@ What's left is testing and filling upstream's own gaps, coordinated with the mai
   that's a Windows App feature request (an incognito keyboard for the whole session). For the
   access-credential docs: on a phone, use a keyboard in incognito mode or a hardware keyboard
   for the Mac password. Found 2026-11-27.
+- **Upstream's `--relay-socket` (v0.17.0, #364–#366) uses the same seam as our broker hook.**
+  It serves a custom `ConnectionSource` (TCP plus a private Unix socket, `relay.sock` next to
+  config.env, where each connection starts with a PROXY v2 header naming the client) through
+  `server.serve(&mut source)`, at the spot in `main.rs` where `spike/broker-handover` starts
+  `--listen-from-broker`. Consequences for Phase 2: (1) our hook should extend that source
+  rather than add a parallel one; (2) an alternative to handing the accepted socket over: the
+  broker relays bytes into each instance's relay socket, keeping the client's address for the
+  lockout and audit log, at the cost of the broker staying in every session's data path (TLS
+  is still end to end); (3) `local_socket::peer_allowed(stream, allow_root)` already exists
+  (the smart-card daemon uses `allow_root`), which answers the spike README's broker peer-check
+  item; (4) `relay_limit` caps refused relayed logons across addresses, which a broker would
+  also need. Relayed connections carry no kernel RTT sample either, the same gap the spike found
+  for brokered ones.
+- **LaunchAgents need `ProcessType = Interactive`** (upstream #331, v0.13.0): without it launchd
+  treats macrdp as a background daemon and macOS caps its thread priority. The Phase 2
+  `/Library/LaunchAgents` plist for the login-window instance needs it too.
+- **Upstream reworked the login lockout** (v0.16.0 security release, GHSA-hj29-c88f-pgxc): a
+  refused CredSSP logon is a strike, an accepted one the only reset, reported by a new
+  `on_authenticated_from` hook (IronRDP fork divergence 38). Our `CredentialValidator` runs
+  inside the CredSSP step (`ServerCredentialsHandler::handle_credentials`, called from
+  `perform_credssp_step` for HYBRID_EX), so a rotated-out secret counts as a strike. For a
+  client negotiating plain HYBRID the validator runs later, after the verdict is reported.
+  Side effect, now in the docs: a new secret trying to take over a session from before the
+  rotation is a refused logon too, so five tries lock that address out.
 - **FreeRDP `/auth-only`** is a good scripted NLA probe, but `sdl-freerdp` exits 1 even on
   success: read its `Authentication only, ERRBASE_SUCCESS` log line instead.
 
@@ -461,3 +495,4 @@ What's left is testing and filling upstream's own gaps, coordinated with the mai
 | 2026-11-26 | 3 (cont.) | 0 | Spike C measured with the Mac unlocked. The capture stall seen on 2026-11-25 wasn't the lock: two macrdp processes with the same code identity evict each other from `replayd` and `startCapture` never returns (new §10a finding); instance b now runs from a re-signed copy. FreeRDP 3.33.1: redirect moves the session in 17 ms, drop + auto-reconnect in 32 ms, Set Error Info disconnects without a reconnect. README and `run-local.sh` updated (24c5719, pushed). Xcode 27.2's license accepted; the controller on `feat/access-credential` builds (release, Xcode toolchain via `DEVELOPER_DIR`) with the same two Combine-import warnings as upstream `main`. | Spike C with mstsc, Windows App and Transom through the broker (needs the user at those clients), and a locked-Mac re-run. Install the fork build to click through the controller and run the Phase 1 live client tests. Probe run for B1/B2. |
 | 2026-11-26 | 3 (cont.) | 1 | Installed the fork build (e461812: `make-app.sh`, the controller, the LaunchAgent) with `AUTH_MODE=access-credential`, mirror-primary; Screen Recording and Accessibility granted, credential created by John-Michael. Moved the test install to port 3389 (upstream's 3390 rests on a wrong premise, §10a). LAN clients first hung because the Application Firewall held their connections behind an unanswered prompt (§10a); after Allow, Windows App for Android signed in with the access credential and ran a 10-minute session. 2026-11-27: John-Michael locked the Mac during a session and unlocked it at the real lock screen from the phone, twice; the phone's keyboard offered autocomplete in the password field, which RDP gives the server no way to prevent (§10a). mstsc on Windows 11 and the yoga9i client (presumably Transom) signed in too. Wi-Fi sessions were laggy on the bitmap path, so the test install now runs `ENABLE_H264=1` + `ADAPTIVE_BITRATE=1`, which John-Michael called much better (§10a). | Phase 1 live tests from mstsc and Transom on antec-win: sign in, lock during a session and unlock at the lock screen, lock-on-disconnect + reconnect (needs a shield mode), rotate while connected, non-US layout; click through the controller. Then Spike C with real clients and the probe run for B1/B2. |
 | 2026-11-27 | 4 | 1 | Upstream released v0.12.0 (14 commits, f5ffcb3). Fast-forwarded the fork's `main` to it and rebased `feat/access-credential` (now 7938703). Two conflicts: `docs/cli.md`, and `src/main.rs`, where upstream split the plain-mode window watcher call in two for `--main-display-while-connected`; both new calls passed `password` and now take `unlock_password` (no other new `password`/`Credentials` uses in upstream's diff). Upstream also bumped IronRDP (takeover candidates negotiated concurrently, #307) and refunds authenticated connections in the rate limiter (#311); the rotation and takeover tests pass on the new pin. Rust 1.95.0 (CI's version): fmt + clippy clean, 501 tests pass; the controller builds with Xcode 27.2 (the same two warnings as upstream). Added a docs commit: phone keyboards (incognito or a hardware keyboard) and the clients now verified to delegate. Opened jm2/macrdp#1, a fork-internal draft, to run CI (Linux included). Rebased this branch onto f5ffcb3; `spike/broker-handover` left on the old base. No `macrdp-dev` signing identity exists, so reinstalling the test install drops its TCC grants. | John-Michael: review jm2/macrdp#1. Reinstall the rebased build (re-grant Screen Recording + Accessibility, maybe the firewall; or create `macrdp-dev` first), then the live tests: mstsc lock/unlock, rotate while connected, controller click-through, Windows App (macOS/Windows) delegation; optionally lock-on-disconnect + reconnect under `--shield-primary`, and the lock screen with `--main-display-while-connected`. Then the upstream PR, only with his approval. |
+| 2026-12-09 | 5 | 1 | Upstream went v0.12.0 → v0.17.0 (94 commits). Rebased `feat/access-credential` onto 762d4c1 (now bd122dc): four mechanical conflicts (`main.rs` config parsing next to the H.264 default flip, both sides' tests appended to `conn_test.rs`, `features.md`, `macos-gotchas.md`); no new upstream code passes the password. Rust 1.95.0 with `--locked`: fmt + clippy clean, 627 tests pass; the controller builds. Checked upstream's lockout rework against our validator (§10a). New docs commit: a user-manual section and the regenerated Connection screenshot (only that image; the Status pane renders this Mac's live state), the lockout side effect, and that this mode stores no Mac password for a same-user process to read (configuration, SECURITY.md, gotchas). Force-pushed; jm2/macrdp#1 updated (fork CI still never ran). Drafted the upstream issue that CONTRIBUTING.md now requires (`docs/fork/upstream-issue-access-credential.md`, not posted). Recorded upstream's `--relay-socket` and `ProcessType` as Phase 2 inputs (§10a); H.264 is upstream's default now. Still open upstream: the 3389 premise, a firewall note, the startup display-asleep failure. #237 unchanged since 11-25. This branch rebased onto 762d4c1; `spike/broker-handover` left on its old base. | John-Michael: review and approve the issue draft; enable the fork's Actions. Reinstall the rebased build (re-grant TCC, maybe the firewall; or create `macrdp-dev` first), then the live tests: mstsc lock/unlock, rotate while connected, controller click-through (including choosing Access credential before the first Start), Windows App (macOS/Windows) delegation; optionally lock-on-disconnect + reconnect under Blank (lockable), and the lock screen with `--main-display-while-connected`. Then the upstream PR, only with his approval. |
