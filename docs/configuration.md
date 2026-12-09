@@ -452,7 +452,11 @@ sign in with a random secret that macrdp generates, not with your Mac password.
 macrdp never asks for, stores or checks the Mac password in this mode: NLA checks
 the access credential, and when the Mac is locked you unlock it by typing your
 password at the real lock screen from the client. Leaking the access credential
-gives someone the lock screen, not your account.
+gives someone the lock screen, not your account. The same holds for a process
+running as you: in the default mode it can read the stored Mac password from the
+Keychain without a prompt (see "The account password lives in the Keychain" in
+[macos-gotchas.md](macos-gotchas.md)), while in this mode there is no Mac password
+stored for it to read.
 
 ```
 macrdp credential rotate          # new secret: stored in the login Keychain, printed once
@@ -479,6 +483,8 @@ macrdp --config <config.env> credential rotate   # use USERNAME/AUTH_MODE from t
   secret can't take it over (a validator compares every client's password with the
   current secret), and the new one can take it over only once it has ended, because
   IronRDP checks a takeover against the credentials captured when the session began.
+  Until then each try with the new secret is a refused logon, so five in a row lock
+  that address out (see the login lockout in [features.md](features.md)).
 - **Removing the item** (Keychain Access, or `security delete-generic-password -s
   macrdp-access -a <user>`) takes effect at the next start. A server that starts with
   no credential waits for one, checking every 30 s, and the menu-bar controller

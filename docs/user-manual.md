@@ -15,6 +15,7 @@ technical detail behind each feature, see the [other guides](../README.md#docume
 - [Connect](#connect)
 - [The controller](#the-controller)
 - [Common setups](#common-setups)
+- [Signing in without your Mac password](#signing-in-without-your-mac-password)
 - [Bringing your devices along](#bringing-your-devices-along)
 - [Keyboard and shortcuts](#keyboard-and-shortcuts)
 - [Troubleshooting](#troubleshooting)
@@ -23,7 +24,9 @@ technical detail behind each feature, see the [other guides](../README.md#docume
 ## What you need
 
 - A Mac with **Apple silicon** (M1 or later), on **macOS 14 Sonoma** or later.
-- Your **Mac account's password**: clients log in with your Mac user name and password.
+- Your **Mac account's password**: clients log in with your Mac user name and password. (Or, so
+  that macrdp never has your password, a separate **access credential**: see
+  [Signing in without your Mac password](#signing-in-without-your-mac-password).)
 - A client on the other computer: the Windows App, Remote Desktop Connection (built into
   Windows), or FreeRDP.
 - To connect from outside your home or office network, a **VPN** (ZeroTier, Tailscale, WireGuard
@@ -58,6 +61,9 @@ Either way you get two apps:
    System Settings.
 2. Click the icon and choose **Start (first run sets up)**. macrdp asks for your Mac password,
    keeps it in your login Keychain, and sets itself to start when you log in.
+   To use an access credential instead, so macrdp never asks for your Mac password, first open
+   **Show macrdp…**, choose **Access credential** in [Connection](#connection) and click
+   **Apply**; **Start** then creates the credential and shows it once.
 3. macOS asks for two permissions. Turn on **macrdp** under both, in
    **System Settings › Privacy & Security**:
    - **Screen Recording**: to show your screen to the client;
@@ -81,7 +87,8 @@ You need the Mac's address (in **System Settings › Network**, or your VPN's ad
 and the port, **3390**. Connect to **`<address>:3390`**, for example `192.168.0.20:3390`.
 
 - **Windows App** (any platform): add a PC with the address `192.168.0.20:3390`, then connect.
-  Log in with your **Mac user name** (the short one, as in your home folder) and password.
+  Log in with your **Mac user name** (the short one, as in your home folder) and password (or the
+  access credential, if you use one).
 - **Remote Desktop Connection (mstsc)** on Windows: type `192.168.0.20:3390` as the computer and
   click **Connect**; it asks for the user name and password.
 - **FreeRDP** on Linux or macOS:
@@ -113,7 +120,7 @@ Click the menu-bar icon for the controller's menu:
 | *macrdp — running (pid …)* | The server's state; a warning appears below it if the server can't start. |
 | **Show macrdp…** | Opens the settings window. |
 | **Start** / **Stop** / **Restart** | Starts or stops the server. The first Start sets everything up. |
-| **Re-enter Password…** | Shown if the stored password no longer works (for example after you changed it). |
+| **Re-enter Password…** | Shown if the stored password no longer works (for example after you changed it). With an access credential it's **Create Access Credential…**, shown if there isn't one. |
 | **Quit Controller** | Closes the controller; the server keeps running. |
 
 The settings window has five sections. Change what you need and click **Apply**: the server
@@ -135,7 +142,12 @@ bitrate, frame rate and network delay.
 - **Allow connections from the network**: on to accept other computers; off for this Mac only.
 - **Report connection quality to the client**: lets Windows clients show the real connection
   quality instead of warning "Your network might be slow". Leave it on.
-- **Change Account Password…**: update the stored password after you change your Mac password.
+- **RDP clients sign in with**: *Mac account password* (the default), or *Access credential*, a
+  random password macrdp makes for remote desktop only (see
+  [Signing in without your Mac password](#signing-in-without-your-mac-password)).
+  - **Change Account Password…**: update the stored password after you change your Mac password.
+  - **New Access Credential…**: make a new access credential; the old one stops working within a
+    few seconds.
 - **Set Up Remote Desktop preset**: one click for the typical unattended setup (a virtual display,
   the Mac's own screen switched off while connected, H.264 video, the app switcher). Review the
   result, then Apply.
@@ -230,6 +242,32 @@ ceiling in Media, or turn off the client's Retina option.
 "Use all my monitors" (mstsc) or multiple displays (Windows App). Still experimental: a
 resolution change takes a few seconds to appear. In mstsc, turn **Smart sizing** off (the window's
 system menu): with it on, the session can come up squeezed into one monitor's width.
+
+## Signing in without your Mac password
+
+Normally macrdp keeps your Mac password in your login Keychain, and clients log in with it. With
+an **access credential**, clients log in with a random password that macrdp makes for remote
+desktop only, and macrdp never asks for, stores or checks your Mac password. When the Mac is
+locked, you unlock it at the lock screen from the client, typing your Mac password there as you
+would at the Mac. Someone who learns the access credential gets as far as the lock screen, not
+into your account.
+
+To switch: in **Show macrdp…** › Connection, set **RDP clients sign in with** to *Access
+credential* and click **Apply**, then **Create Access Credential…** (on a first start, **Start**
+does this). macrdp shows the credential once: save it in your client as the password, with your
+Mac user name as before. **New Access Credential…** makes a new one at any time.
+
+- **Automatic unlock isn't available**, because it needs your Mac password. Turn on *Lock while
+  away* ([Display](#display)): without it, a session left unlocked is open to anyone with the
+  access credential.
+- **On a phone**, switch the keyboard to incognito mode before typing your Mac password at the
+  lock screen, or use a hardware keyboard: a phone keyboard may suggest, and learn, what you type
+  in a remote session.
+- **A client set to Restricted Admin or Remote Credential Guard** (Windows options that keep
+  your password from the remote computer) can't sign in this way.
+- **A new credential and a connected session.** The session stays connected, and nobody can take
+  it over until it ends: not with the old credential, and not yet with the new one. Tries count
+  as failed logins, and five in a row lock that address out for a while.
 
 ## Bringing your devices along
 
@@ -331,7 +369,8 @@ relevant lines when you [report an issue](https://github.com/clintcan/macrdp/iss
    `launchctl bootout gui/$UID/com.clintcan.macrdp; rm ~/Library/LaunchAgents/com.clintcan.macrdp.plist`
 3. Delete both apps from Applications (or `brew uninstall --cask macrdp`).
 4. Optionally delete your settings and certificate, `~/Library/Application Support/macrdp`, and
-   the stored password (Keychain Access, item "macrdp").
+   the stored password (Keychain Access, item "macrdp", or "macrdp-access" for an access
+   credential).
 5. If you installed them, before deleting the apps: remove the microphone driver with **Remove…**
    in Media, and the smart-card handler with
    `/Applications/macrdp.app/Contents/Resources/install-ifd-handler.sh --uninstall`. macOS removes
