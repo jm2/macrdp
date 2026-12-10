@@ -106,6 +106,11 @@ final class SettingsModel: ObservableObject {
     // appends spurious keys, and a legacy CAPTURE_PRIMARY=1 config is left intact
     // until the user touches the display settings.
     private func normalize() {
+        // Access-credential sign-in => no virtual display: every sign-in locks the
+        // Mac, and the client sees the lock screen to unlock it only when it
+        // mirrors the Mac's own screen. The server refuses to start with both set.
+        // Runs first so the virtual-display-off branch below resets its children.
+        if usesAccessCredential, draft["VIRTUAL_DISPLAY"] == "1" { draft["VIRTUAL_DISPLAY"] = "0" }
         let mode = draft["PRIMARY_MODE"] ?? ""
         let modeActive = mode != "" && mode != "none"
         // Virtual display off => no primary-screen takeover (reset the mode +
@@ -139,6 +144,10 @@ final class SettingsModel: ObservableObject {
         if draft["MULTI_MONITOR"] == "1" && !multiMonitorAllowed {
             draft["MULTI_MONITOR"] = "0"
         }
+        // Access-credential sign-in => no automatic unlock: it types the Mac
+        // password, which this mode never stores, and the server refuses to
+        // start with both set.
+        if usesAccessCredential, draft["AUTO_UNLOCK"] == "1" { draft["AUTO_UNLOCK"] = "0" }
         // Tunnel off => clear the video-migrate child. Tunnel on + migrate on =>
         // ensure H.264 (the migrate toggle is UI-disabled until the tunnel is on,
         // so this never has to re-enable the tunnel itself).
@@ -160,6 +169,8 @@ final class SettingsModel: ObservableObject {
             && primaryMode == "none"
             && !extra.contains("--no-client-resolution")
     }
+    /// Whether the draft selects access-credential sign-in (AUTH_MODE).
+    var usesAccessCredential: Bool { AccessCredential.isSelected(draft) }
 
     // MARK: - Network bind (loopback <-> all interfaces, port preserved)
 

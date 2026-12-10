@@ -249,7 +249,8 @@ private struct ConnectionTab: View {
                             a.messageText = "Allow connections from the network?"
                             a.informativeText = "macrdp will listen on all interfaces (0.0.0.0), so other "
                                 + "devices on your network can connect. Access still requires TLS and your "
-                                + "macOS account password — enable only on a network you trust."
+                                + (model.usesAccessCredential ? "RDP access credential" : "macOS account password")
+                                + " — enable only on a network you trust."
                             a.addButton(withTitle: "Allow")
                             a.addButton(withTitle: "Cancel")
                             NSApp.activate(ignoringOtherApps: true)
@@ -272,18 +273,42 @@ private struct ConnectionTab: View {
                     + "slow” on a fast network.")
                     .font(.caption).foregroundColor(.secondary)
             }
-            Section("Account") {
-                Button(model.controller.hasKeychainPassword()
-                    ? "Change Account Password…" : "Set Account Password…") {
-                    model.controller.setPassword()
+            Section("Sign-in") {
+                Picker("RDP clients sign in with", selection: Binding(
+                    get: { model.usesAccessCredential ? AccessCredential.modeValue : "account" },
+                    set: { model.setString("AUTH_MODE", $0) })) {
+                    Text("Mac account password").tag("account")
+                    Text("Access credential").tag(AccessCredential.modeValue)
                 }
-                Text("Stored in your login Keychain; RDP clients authenticate against your Mac account.")
-                    .font(.caption).foregroundColor(.secondary)
+                if model.usesAccessCredential {
+                    Button(model.controller.hasAccessCredential()
+                        ? "New Access Credential…" : "Create Access Credential…") {
+                        model.controller.rotateAccessCredential()
+                    }
+                    Text("Clients sign in as “\(model.controller.rdpUsername)” with a random secret macrdp "
+                        + "generates and shows once. Your Mac password is never asked for or stored: "
+                        + "every sign-in locks the Mac, and you unlock it at the lock screen from your "
+                        + "RDP client. Needs “Require password after screen saver begins” set to "
+                        + "Immediately (Lock Screen settings). The headless virtual display isn't "
+                        + "available in this mode.")
+                        .font(.caption).foregroundColor(.secondary)
+                } else {
+                    Button(model.controller.hasKeychainPassword()
+                        ? "Change Account Password…" : "Set Account Password…") {
+                        model.controller.setPassword()
+                    }
+                    Text("Stored in your login Keychain; RDP clients authenticate against your Mac account.")
+                        .font(.caption).foregroundColor(.secondary)
+                }
             }
             Section("Quick setup") {
                 Button("Set Up Remote Desktop preset") { model.applyRemoteDesktopPreset() }
-                Text("Stages a headless virtual display + detach the physical panel + H.264 + the "
-                    + "app-switcher HUD. Review the Display and Media sections, then Apply.")
+                    .disabled(model.usesAccessCredential)
+                Text(model.usesAccessCredential
+                    ? "The preset uses a headless virtual display, which access-credential sign-in "
+                        + "doesn't support."
+                    : "Stages a headless virtual display + detach the physical panel + H.264 + the "
+                        + "app-switcher HUD. Review the Display and Media sections, then Apply.")
                     .font(.caption).foregroundColor(.secondary)
             }
         }
@@ -347,8 +372,13 @@ private struct DisplayTab: View {
         Form {
             Section("Virtual display") {
                 Toggle("Headless virtual display", isOn: model.boolBinding("VIRTUAL_DISPLAY"))
-                Text("Serves a headless display at the resolution below instead of mirroring the "
-                    + "physical panel — the local Mac screen stays free.")
+                    .disabled(model.usesAccessCredential)
+                Text(model.usesAccessCredential
+                    ? "Not available with access-credential sign-in: every sign-in locks the Mac, "
+                        + "and the lock screen is known to reach the client only when it mirrors "
+                        + "the Mac's own screen."
+                    : "Serves a headless display at the resolution below instead of mirroring the "
+                        + "physical panel — the local Mac screen stays free.")
                     .font(.caption).foregroundColor(.secondary)
                 Picker("Resolution", selection: Binding(
                     get: { model.resolution }, set: { model.setResolution($0) })) {
@@ -390,6 +420,7 @@ private struct DisplayTab: View {
                     Text("Blank — keep apps on Mac (can't lock)").tag("capture")
                 }
                 .pickerStyle(.radioGroup)
+                .disabled(model.usesAccessCredential)
                 Text("Detach/Blank auto-enable the virtual display. “Blank (can't lock)” uses capture — "
                     + "while engaged the Mac CANNOT be locked. “Blank (lockable)” shields with a black "
                     + "window and stays lockable.")
@@ -402,8 +433,13 @@ private struct DisplayTab: View {
                     .disabled(!headless)
                 Toggle("Unlock it automatically when a client reconnects",
                        isOn: model.boolBinding("AUTO_UNLOCK"))
-                    .disabled(!headless)
-                if !headless {
+                    .disabled(!headless || model.usesAccessCredential)
+                if model.usesAccessCredential {
+                    Text("Not available with access-credential sign-in, which doesn't support the "
+                        + "Detach/Blank modes; it locks the Mac at every sign-in instead. After you "
+                        + "disconnect, the Mac stays unlocked until you lock it (⌃⌘Q before leaving).")
+                        .font(.caption).foregroundColor(.secondary)
+                } else if !headless {
                     Text("Needs one of the Detach/Blank modes above.")
                         .font(.caption).foregroundColor(.secondary)
                 } else if model.bool("LOCK_ON_DISCONNECT") && !model.bool("AUTO_UNLOCK") {

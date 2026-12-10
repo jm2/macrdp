@@ -57,7 +57,9 @@ Known limits, documented and outside the threat model:
   other accounts on the Mac, but not to processes running as your own user, as with most desktop
   IPC. A hostile process already running as your user is out of scope; note that such a process
   can also read your login password from the Keychain without a prompt, because the item trusts
-  `/usr/bin/security` so the headless server can read it. The microphone feed is the
+  `/usr/bin/security` so the headless server can read it. With `--auth access-credential` no
+  login password is stored; the access credential it could read instead reaches only the lock
+  screen. The microphone feed is the
   exception the other way: other accounts can read a live redirected mic, because Core Audio
   reads it as a system account. See "The feature-gated helper channels…" in
   [docs/macos-gotchas.md](docs/macos-gotchas.md).
