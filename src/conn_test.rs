@@ -2907,9 +2907,23 @@ fn build_access_credential_server(
     let mut server =
         build_test_server_full(port, 1024, 768, false, None, crate::bitmap_codecs(), true);
     server.set_credential_validator(Some(Arc::new(
-        crate::access_credential::AccessCredentialValidator::new(current),
+        crate::access_credential::AccessCredentialValidator::new(
+            current,
+            lock_at_sign_in(&crate::access_credential::FakeScreen::new(true, true)),
+        ),
     )));
     server
+}
+
+/// The sign-in lock over a stand-in Mac (never the real one: these tests must
+/// not lock the machine running them), with a short timeout.
+fn lock_at_sign_in(
+    screen: &Arc<crate::access_credential::FakeScreen>,
+) -> Arc<crate::access_credential::LockAtSignIn> {
+    Arc::new(crate::access_credential::LockAtSignIn::with_timeout(
+        screen.clone(),
+        std::time::Duration::from_millis(500),
+    ))
 }
 
 /// Whether the server kept a session for a client sending `password`. A denied
@@ -3065,6 +3079,99 @@ async fn kept_session_nla(
         .map(|()| framed)
 }
 
+/// A server as `main.rs` builds it under `--auth access-credential`, over NLA:
+/// `password` as the NLA credential and `validator` as macrdp's check.
+fn build_access_credential_nla_server(
+    addr: SocketAddr,
+    tls: tokio_rustls::TlsAcceptor,
+    public_key: Vec<u8>,
+    password: &str,
+    validator: crate::access_credential::AccessCredentialValidator,
+) -> RdpServer {
+    let mut server = RdpServer::builder()
+        .with_addr((Ipv4Addr::LOCALHOST, addr.port()))
+        .with_hybrid(tls, public_key)
+        .with_input_handler(TestInput)
+        .with_display_handler(TestDisplay {
+            size: ServerDesktopSize {
+                width: 1024,
+                height: 768,
+            },
+        })
+        .with_sound_factory(Some(Box::new(KeepAliveSound { audio_sender: None })))
+        .with_bitmap_codecs(crate::bitmap_codecs())
+        .with_connection_policy(ConnectionPolicy::Preempt)
+        .build();
+    server.set_credentials(Some(ironrdp_server::Credentials {
+        username: "test".into(),
+        password: password.into(),
+        domain: None,
+    }));
+    server.set_credential_validator(Some(Arc::new(validator)));
+    server
+}
+
+/// Every sign-in locks the Mac before it is served, and a Mac that won't lock
+/// refuses even the right credential rather than show the desktop. A wrong
+/// credential is refused without locking anything.
+#[tokio::test]
+async fn an_access_credential_sign_in_is_refused_while_the_mac_wont_lock() -> anyhow::Result<()> {
+    use crate::access_credential::{AccessCredentialValidator, CurrentSecret, FakeScreen};
+    use zeroize::Zeroizing;
+    init_tracing();
+
+    let probe = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = probe.local_addr()?;
+    drop(probe);
+
+    let (tls, public_key) = server_tls_acceptor_with_public_key();
+    let current = CurrentSecret::new(Zeroizing::new("secret".into()));
+    let screen = FakeScreen::new(false, false);
+    let mut server = build_access_credential_nla_server(
+        addr,
+        tls,
+        public_key.clone(),
+        "secret",
+        AccessCredentialValidator::new(current, lock_at_sign_in(&screen)),
+    );
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run().await;
+            });
+
+            let wrong = connect_with_retry(addr).await?;
+            assert!(kept_session_nla(wrong, "not-it", &public_key)
+                .await
+                .is_none());
+            assert_eq!(
+                screen.starts(),
+                0,
+                "a wrong credential must not lock the Mac"
+            );
+
+            let right = connect_with_retry(addr).await?;
+            assert!(
+                kept_session_nla(right, "secret", &public_key)
+                    .await
+                    .is_none(),
+                "the right credential must be refused while the Mac won't lock"
+            );
+            assert_eq!(
+                screen.starts(),
+                1,
+                "the sign-in should have tried to lock the Mac"
+            );
+            assert!(!screen.locked());
+
+            server_task.abort();
+            anyhow::Ok(())
+        })
+        .await
+}
+
 /// After a rotation, the old secret must not take over a live session. IronRDP
 /// authenticates a takeover candidate against the credentials captured when
 /// the live session began, so the old secret still completes NLA; the macrdp
@@ -3084,28 +3191,14 @@ async fn a_rotated_access_credential_cannot_take_over_a_live_session() -> anyhow
 
     let (tls, public_key) = server_tls_acceptor_with_public_key();
     let current = CurrentSecret::new(Zeroizing::new("old-secret".into()));
-    let mut server = RdpServer::builder()
-        .with_addr((Ipv4Addr::LOCALHOST, addr.port()))
-        .with_hybrid(tls, public_key.clone())
-        .with_input_handler(TestInput)
-        .with_display_handler(TestDisplay {
-            size: ServerDesktopSize {
-                width: 1024,
-                height: 768,
-            },
-        })
-        .with_sound_factory(Some(Box::new(KeepAliveSound { audio_sender: None })))
-        .with_bitmap_codecs(crate::bitmap_codecs())
-        .with_connection_policy(ConnectionPolicy::Preempt)
-        .build();
-    server.set_credentials(Some(ironrdp_server::Credentials {
-        username: "test".into(),
-        password: "old-secret".into(),
-        domain: None,
-    }));
-    server.set_credential_validator(Some(Arc::new(AccessCredentialValidator::new(
-        current.clone(),
-    ))));
+    let screen = crate::access_credential::FakeScreen::new(false, true);
+    let mut server = build_access_credential_nla_server(
+        addr,
+        tls,
+        public_key.clone(),
+        "old-secret",
+        AccessCredentialValidator::new(current.clone(), lock_at_sign_in(&screen)),
+    );
     let handle = server.handle().clone();
 
     let local = tokio::task::LocalSet::new();
@@ -3120,6 +3213,9 @@ async fn a_rotated_access_credential_cannot_take_over_a_live_session() -> anyhow
             let mut framed_a = kept_session_nla(a, "old-secret", &public_key)
                 .await
                 .ok_or_else(|| anyhow::anyhow!("the first client should be served"))?;
+            assert!(screen.locked(), "the Mac must be locked before A is served");
+            // A unlocks at the lock screen. Refused takeovers must not lock it.
+            screen.unlock();
 
             assert!(apply(
                 &current,
@@ -3160,6 +3256,12 @@ async fn a_rotated_access_credential_cannot_take_over_a_live_session() -> anyhow
                     .await
                     .is_ok(),
                 "a refused takeover must leave the live session alone"
+            );
+
+            assert_eq!(
+                screen.starts(),
+                1,
+                "a refused takeover must not lock the Mac"
             );
 
             // Once A has gone, the new secret is served and the old one isn't.

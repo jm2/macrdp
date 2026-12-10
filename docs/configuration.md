@@ -450,9 +450,9 @@ notes in `docs/known-quirks.md` for the full story and the tuning history.
 With `--auth access-credential` (config `AUTH_MODE=access-credential`) RDP clients
 sign in with a random secret that macrdp generates, not with your Mac password.
 macrdp never asks for, stores or checks the Mac password in this mode: NLA checks
-the access credential, and when the Mac is locked you unlock it by typing your
-password at the real lock screen from the client. Leaking the access credential
-gives someone the lock screen, not your account. The same holds for a process
+the access credential, every sign-in locks the Mac, and you unlock it by typing
+your password at the real lock screen from the client. Leaking the access
+credential gives someone the lock screen, not your account. The same holds for a process
 running as you: in the default mode it can read the stored Mac password from the
 Keychain without a prompt (see "The account password lives in the Keychain" in
 [macos-gotchas.md](macos-gotchas.md)), while in this mode there is no Mac password
@@ -489,13 +489,29 @@ macrdp --config <config.env> credential rotate   # use USERNAME/AUTH_MODE from t
   macrdp-access -a <user>`) takes effect at the next start. A server that starts with
   no credential waits for one, checking every 30 s, and the menu-bar controller
   offers to create it.
+- **Every sign-in locks the Mac first.** Once a client's credential checks out,
+  macrdp starts the lock screen (as `--lock-on-disconnect` does, with
+  `ScreenSaverEngine.app`) and holds the connection until macOS reports the screen
+  locked; only then does the session start, so nothing of the desktop, the
+  clipboard or the audio reaches the client before the lock. An already locked Mac
+  is left as it is. This covers a Mac left unlocked, a restart, and a client taking
+  over a live session with the credential. A wrong credential never locks anything.
+  The cost: you type your Mac password at the lock screen on every new connection
+  (an in-place recovery from a black screen isn't a new connection).
+- **The Mac must require its password immediately** after the screen saver begins
+  (System Settings › Lock Screen). Otherwise starting the screen saver doesn't lock
+  it, and a sign-in that isn't confirmed locked within 5 s is refused rather than
+  shown the desktop; startup warns when the setting isn't Immediately. Each refused
+  sign-in counts toward the login lockout like a wrong password.
 - **Can't be combined with** `--password`, `--password-file` / `PASSWORD_FILE`,
-  `--skip-auth` or `--auto-unlock` / `AUTO_UNLOCK` (which types the Mac password
-  into the lock screen); startup stops with an error naming the setting.
-  `USE_KEYCHAIN` is ignored.
-- **Pair it with `--lock-on-disconnect`.** A session left unlocked is reachable with
-  the access credential alone, exactly as it is with the account password in the
-  default mode.
+  `--skip-auth`, `--auto-unlock` / `AUTO_UNLOCK` (which types the Mac password
+  into the lock screen) or `--virtual-display` / `VIRTUAL_DISPLAY` and the modes
+  built on it; startup stops with an error naming the setting. The client has to
+  see the lock screen to unlock it, which is verified only when it sees the Mac's
+  own screen; with a virtual display the lock screen can stay on the Mac's screen.
+  So `--lock-on-disconnect` isn't available either (it needs a headless mode):
+  after you disconnect the Mac stays unlocked until you lock it. `USE_KEYCHAIN` is
+  ignored.
 - **Clients must delegate their credentials** in the NLA exchange, as standard
   CredSSP does. Verified live with FreeRDP 3.33, mstsc on Windows 11 (build 26100)
   and Windows App for Android (build 79461); Windows App for macOS and Windows not

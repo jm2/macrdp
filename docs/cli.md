@@ -26,6 +26,8 @@ Useful CLI flags (see `src/main.rs::Args` for the full set):
 --skip-auth               # bypass PAM (also skips password validation)
 --auth access-credential  # clients sign in with a random access credential instead of the
                           #   Mac password (never stored or checked). Config key AUTH_MODE.
+                          #   Every sign-in locks the Mac first; unlock at the lock screen.
+                          #   Refused with --auto-unlock and --virtual-display.
                           #   `macrdp credential rotate|status|show-username` manages it;
                           #   see docs/configuration.md "Access-credential sign-in".
 --width  / --height       # override autodetected display size. With --virtual-display

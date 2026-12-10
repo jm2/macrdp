@@ -150,7 +150,7 @@ bitrate, frame rate and network delay.
     few seconds.
 - **Set Up Remote Desktop preset**: one click for the typical unattended setup (a virtual display,
   the Mac's own screen switched off while connected, H.264 video, the app switcher). Review the
-  result, then Apply.
+  result, then Apply. Not available with an access credential, which can't use a virtual display.
 
 ### Display
 
@@ -177,7 +177,8 @@ bitrate, frame rate and network delay.
   connection (moving your windows over, unlocking the Mac) comes about 10 seconds later.
 - **Lock while away (experimental)**: lock the Mac when the last client leaves, and optionally
   unlock it automatically when you reconnect. Needs one of the Detach or Blank modes, and
-  "Require password" set to *Immediately* in macOS's Lock Screen settings.
+  "Require password" set to *Immediately* in macOS's Lock Screen settings. Not available with an
+  access credential, which locks the Mac at every sign-in instead.
 
 **HiDPI.** In config.env, `VD_HIDPI=auto` gives a Retina client a sharp 2× desktop and other
 clients a normal one (see [Configuration](configuration.md)).
@@ -247,19 +248,24 @@ system menu): with it on, the session can come up squeezed into one monitor's wi
 
 Normally macrdp keeps your Mac password in your login Keychain, and clients log in with it. With
 an **access credential**, clients log in with a random password that macrdp makes for remote
-desktop only, and macrdp never asks for, stores or checks your Mac password. When the Mac is
-locked, you unlock it at the lock screen from the client, typing your Mac password there as you
-would at the Mac. Someone who learns the access credential gets as far as the lock screen, not
-into your account.
+desktop only, and macrdp never asks for, stores or checks your Mac password. Every time a client
+signs in, macrdp locks the Mac first, and you unlock it at the lock screen from the client, typing
+your Mac password there as you would at the Mac. Someone who learns the access credential gets as
+far as the lock screen, not into your account.
 
 To switch: in **Show macrdp…** › Connection, set **RDP clients sign in with** to *Access
 credential* and click **Apply**, then **Create Access Credential…** (on a first start, **Start**
 does this). macrdp shows the credential once: save it in your client as the password, with your
 Mac user name as before. **New Access Credential…** makes a new one at any time.
 
-- **Automatic unlock isn't available**, because it needs your Mac password. Turn on *Lock while
-  away* ([Display](#display)): without it, a session left unlocked is open to anyone with the
-  access credential.
+- **Set the Mac to ask for its password immediately:** System Settings › Lock Screen, “Require
+  password after screen saver begins or display is turned off”: *Immediately*. macrdp locks the
+  Mac by starting the screen saver, so with a delay the Mac isn't locked yet, and the connection
+  is refused rather than showing the desktop.
+- **The headless virtual display isn't available**, nor the Detach and Blank modes and *Lock while
+  away* that build on it: the lock screen has to be on the screen your client sees. After you
+  disconnect, the Mac stays unlocked until you lock it (⌃⌘Q in the session before you leave).
+- **Automatic unlock isn't available**, because it needs your Mac password.
 - **On a phone**, switch the keyboard to incognito mode before typing your Mac password at the
   lock screen, or use a hardware keyboard: a phone keyboard may suggest, and learn, what you type
   in a remote session.

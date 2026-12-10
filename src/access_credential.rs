@@ -9,9 +9,19 @@
 //! Mac password. NLA gates the network with the access credential, and the
 //! remote user authenticates to macOS only through Apple's own lock screen.
 //! Leaking the access credential gives an attacker the lock screen, not the
-//! account. (A session left unlocked is reachable with the access credential
-//! alone, exactly as it is with the account password in `account` mode, which
-//! is why `--lock-on-disconnect` is the recommended pairing.)
+//! account.
+//!
+//! That holds only if the Mac is locked when the client gets in, so every
+//! sign-in locks it first ([`LockAtSignIn`]): once the access credential checks
+//! out, macrdp starts the lock screen and holds the connection until macOS
+//! reports the screen locked, before any frame, input, clipboard or audio.
+//! A Mac that doesn't lock within [`LOCK_CONFIRM_TIMEOUT`] refuses the
+//! connection rather than show the desktop. Without this, the credential
+//! reached the desktop whenever the Mac was unlocked: someone using it, a
+//! restart, a takeover of a live session. The lock screen also has to be on
+//! the display the client sees, which is verified only when it mirrors the
+//! Mac's own screen, so this mode refuses `--virtual-display` and the modes
+//! built on it ([`conflicting_setting`]).
 //!
 //! The credential lives in the login Keychain as a generic password, service
 //! [`KEYCHAIN_SERVICE`], account = the RDP username. It is separate from the
@@ -111,7 +121,17 @@ pub fn conflicting_setting(
     password_file: bool,
     skip_auth: bool,
     auto_unlock: bool,
+    virtual_display: bool,
 ) -> Option<&'static str> {
+    if virtual_display {
+        return Some(
+            "--virtual-display (VIRTUAL_DISPLAY=1, and the modes built on it) can't be combined \
+             with --auth access-credential yet. Every sign-in locks the Mac, and the client \
+             must see the lock screen to unlock it; that is verified only when the client \
+             sees the Mac's own screen. With a virtual display the lock screen can stay on \
+             the Mac's screen while the client sees the virtual one",
+        );
+    }
     if auto_unlock {
         return Some(
             "--auto-unlock (AUTO_UNLOCK=1) types the Mac account password into the lock \
@@ -315,13 +335,21 @@ impl CurrentSecret {
 /// rotation (`conn_test::a_rotated_access_credential_cannot_take_over_a_live_session`).
 /// The username isn't compared: NLA already did, and it doesn't change on
 /// rotation.
+///
+/// A client with the current secret is accepted only once the Mac is locked
+/// ([`LockAtSignIn`]); a wrong secret is refused without touching the lock, so
+/// only someone holding the credential can lock the Mac. If the Mac won't lock,
+/// the connection is refused as a validator failure, which IronRDP reports as
+/// a failed CredSSP exchange, so it counts toward the login lockout like a
+/// wrong password.
 pub struct AccessCredentialValidator {
     current: CurrentSecret,
+    lock: Arc<LockAtSignIn>,
 }
 
 impl AccessCredentialValidator {
-    pub fn new(current: CurrentSecret) -> Self {
-        Self { current }
+    pub fn new(current: CurrentSecret, lock: Arc<LockAtSignIn>) -> Self {
+        Self { current, lock }
     }
 }
 
@@ -331,11 +359,153 @@ impl CredentialValidator for AccessCredentialValidator {
         &self,
         credentials: &Credentials,
     ) -> Result<CredentialDecision, CredentialValidationError> {
-        Ok(if self.current.matches(&credentials.password) {
-            CredentialDecision::Accept
-        } else {
-            CredentialDecision::Reject
+        if !self.current.matches(&credentials.password) {
+            return Ok(CredentialDecision::Reject);
+        }
+        match self.lock.ensure_locked().await {
+            Ok(()) => Ok(CredentialDecision::Accept),
+            Err(why) => {
+                warn!("access credential: refusing the connection: {why}");
+                Err(CredentialValidationError::new(std::io::Error::other(why)))
+            }
+        }
+    }
+}
+
+// ---- locking at sign-in -----------------------------------------------------
+
+/// The Mac's screen lock, as [`LockAtSignIn`] needs it. `main.rs` implements it
+/// with `ScreenSaverEngine.app` and the session dictionary; tests use a fake.
+pub trait ScreenLock: Send + Sync + 'static {
+    /// Whether the screen is locked; `None` when macOS couldn't say.
+    fn is_locked(&self) -> Option<bool>;
+    /// Start locking the screen (may block briefly); false when that couldn't
+    /// even start.
+    fn start_lock(&self) -> bool;
+}
+
+/// How long a sign-in waits for macOS to report the screen locked after
+/// starting the lock screen. The Mac must require its password immediately
+/// after the screen saver begins; with a delay it reports locked only once the
+/// delay has passed, and a delay longer than this refuses every connection.
+pub const LOCK_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often the lock state is re-read while waiting.
+const LOCK_POLL: Duration = Duration::from_millis(100);
+
+/// Locks the Mac before a sign-in is accepted. See the module docs.
+pub struct LockAtSignIn {
+    screen: Arc<dyn ScreenLock>,
+    timeout: Duration,
+    /// Concurrent sign-ins (takeover candidates) lock one at a time, so the
+    /// second finds the screen already locked instead of starting it again.
+    one_at_a_time: tokio::sync::Mutex<()>,
+}
+
+impl LockAtSignIn {
+    pub fn new(screen: Arc<dyn ScreenLock>) -> Self {
+        Self::with_timeout(screen, LOCK_CONFIRM_TIMEOUT)
+    }
+
+    pub fn with_timeout(screen: Arc<dyn ScreenLock>, timeout: Duration) -> Self {
+        Self {
+            screen,
+            timeout,
+            one_at_a_time: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Return once macOS reports the screen locked, starting the lock screen
+    /// if it isn't; the error says why it didn't lock. Only a confirmed
+    /// `Some(true)` counts: an unknown state is treated as unlocked.
+    pub async fn ensure_locked(&self) -> std::result::Result<(), String> {
+        let _turn = self.one_at_a_time.lock().await;
+        if self.screen.is_locked() == Some(true) {
+            return Ok(());
+        }
+        let screen = Arc::clone(&self.screen);
+        let started = tokio::task::spawn_blocking(move || screen.start_lock())
+            .await
+            .unwrap_or(false);
+        if !started {
+            return Err("couldn't start the lock screen (ScreenSaverEngine.app)".into());
+        }
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        loop {
+            tokio::time::sleep(LOCK_POLL).await;
+            if self.screen.is_locked() == Some(true) {
+                info!("access credential: locked the Mac for a sign-in");
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "macOS didn't report the screen locked within {} s of starting the lock \
+                     screen; check that Lock Screen settings require the password immediately \
+                     after the screen saver begins",
+                    self.timeout.as_secs_f32()
+                ));
+            }
+        }
+    }
+}
+
+/// A stand-in Mac for tests: `start_lock` locks it if `lockable`, after
+/// `polls_to_lock` further reads, and the test can unlock it again.
+#[cfg(test)]
+pub struct FakeScreen {
+    locked: std::sync::atomic::AtomicBool,
+    lockable: bool,
+    polls_to_lock: std::sync::atomic::AtomicUsize,
+    pub starts: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl FakeScreen {
+    pub fn new(locked: bool, lockable: bool) -> Arc<Self> {
+        Arc::new(Self {
+            locked: locked.into(),
+            lockable,
+            polls_to_lock: 0.into(),
+            starts: 0.into(),
         })
+    }
+
+    pub fn locked(&self) -> bool {
+        self.locked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn unlock(&self) {
+        self.locked
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn starts(&self) -> usize {
+        self.starts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+impl ScreenLock for FakeScreen {
+    fn is_locked(&self) -> Option<bool> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let pending = self.polls_to_lock.load(SeqCst);
+        if pending > 0 {
+            if pending == 1 {
+                self.locked.store(true, SeqCst);
+            }
+            self.polls_to_lock.store(pending - 1, SeqCst);
+        }
+        Some(self.locked.load(SeqCst))
+    }
+
+    fn start_lock(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.starts.fetch_add(1, SeqCst);
+        if self.lockable {
+            // Locks on the third read after starting, as macOS takes a moment.
+            self.polls_to_lock.store(3, SeqCst);
+        }
+        true
     }
 }
 
@@ -605,19 +775,22 @@ mod tests {
 
     #[test]
     fn conflicts_name_the_setting() {
-        assert_eq!(conflicting_setting(false, false, false, false), None);
-        assert!(conflicting_setting(false, false, false, true)
+        assert_eq!(conflicting_setting(false, false, false, false, false), None);
+        assert!(conflicting_setting(false, false, false, true, false)
             .unwrap()
             .contains("--auto-unlock"));
-        assert!(conflicting_setting(true, false, false, false)
+        assert!(conflicting_setting(true, false, false, false, false)
             .unwrap()
             .contains("--password"));
-        assert!(conflicting_setting(false, true, false, false)
+        assert!(conflicting_setting(false, true, false, false, false)
             .unwrap()
             .contains("PASSWORD_FILE"));
-        assert!(conflicting_setting(false, false, true, false)
+        assert!(conflicting_setting(false, false, true, false, false)
             .unwrap()
             .contains("--skip-auth"));
+        assert!(conflicting_setting(false, false, false, false, true)
+            .unwrap()
+            .contains("--virtual-display"));
     }
 
     #[test]
@@ -633,10 +806,113 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn lock_on(screen: &Arc<FakeScreen>) -> Arc<LockAtSignIn> {
+        Arc::new(LockAtSignIn::with_timeout(
+            screen.clone(),
+            Duration::from_millis(400),
+        ))
+    }
+
+    #[tokio::test]
+    async fn an_already_locked_mac_is_left_alone() {
+        let screen = FakeScreen::new(true, true);
+        assert_eq!(lock_on(&screen).ensure_locked().await, Ok(()));
+        assert_eq!(screen.starts(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unlocked_mac_is_locked_and_confirmed() {
+        let screen = FakeScreen::new(false, true);
+        let lock = lock_on(&screen);
+        assert_eq!(lock.ensure_locked().await, Ok(()));
+        assert!(screen.locked());
+        assert_eq!(screen.starts(), 1);
+        // Unlocked again (the user typed the password): the next sign-in locks
+        // it again.
+        screen.unlock();
+        assert_eq!(lock.ensure_locked().await, Ok(()));
+        assert_eq!(screen.starts(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_mac_that_wont_lock_is_an_error() {
+        let screen = FakeScreen::new(false, false);
+        let err = lock_on(&screen).ensure_locked().await.unwrap_err();
+        assert!(err.contains("immediately"), "{err}");
+        assert_eq!(screen.starts(), 1);
+    }
+
+    /// An unknown lock state never counts as locked.
+    #[tokio::test]
+    async fn an_unknown_lock_state_is_an_error() {
+        struct Unknown;
+        impl ScreenLock for Unknown {
+            fn is_locked(&self) -> Option<bool> {
+                None
+            }
+            fn start_lock(&self) -> bool {
+                true
+            }
+        }
+        let lock = LockAtSignIn::with_timeout(Arc::new(Unknown), Duration::from_millis(300));
+        assert!(lock.ensure_locked().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_lock_screen_that_wont_start_is_an_error() {
+        struct NoStart;
+        impl ScreenLock for NoStart {
+            fn is_locked(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn start_lock(&self) -> bool {
+                false
+            }
+        }
+        let lock = LockAtSignIn::with_timeout(Arc::new(NoStart), Duration::from_secs(30));
+        let started = std::time::Instant::now();
+        assert!(lock.ensure_locked().await.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "didn't wait out the timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn validator_locks_only_for_the_current_secret() {
+        let creds = |p: &str| Credentials {
+            username: "anyone".into(),
+            password: p.into(),
+            domain: None,
+        };
+        let current = CurrentSecret::new(Zeroizing::new("s1".into()));
+
+        let screen = FakeScreen::new(false, true);
+        let v = AccessCredentialValidator::new(current.clone(), lock_on(&screen));
+        assert_eq!(
+            v.validate(&creds("wrong")).await.unwrap(),
+            CredentialDecision::Reject
+        );
+        assert_eq!(screen.starts(), 0, "a wrong secret must not lock the Mac");
+        assert_eq!(
+            v.validate(&creds("s1")).await.unwrap(),
+            CredentialDecision::Accept
+        );
+        assert!(screen.locked());
+
+        let stuck = FakeScreen::new(false, false);
+        let v = AccessCredentialValidator::new(current, lock_on(&stuck));
+        assert!(
+            v.validate(&creds("s1")).await.is_err(),
+            "the right secret must be refused while the Mac won't lock"
+        );
+    }
+
     #[tokio::test]
     async fn validator_follows_the_current_secret() {
         let current = CurrentSecret::new(Zeroizing::new("s1".into()));
-        let v = AccessCredentialValidator::new(current.clone());
+        let v =
+            AccessCredentialValidator::new(current.clone(), lock_on(&FakeScreen::new(true, true)));
         let creds = |p: &str| Credentials {
             username: "anyone".into(),
             password: p.into(),

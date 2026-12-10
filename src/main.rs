@@ -1828,7 +1828,7 @@ fn lock_session() -> bool {
     if !std::path::Path::new(SCREEN_SAVER_ENGINE).exists() {
         tracing::warn!(
             path = SCREEN_SAVER_ENGINE,
-            "lock-on-disconnect: ScreenSaverEngine not found — cannot lock the screen"
+            "lock screen: ScreenSaverEngine not found — cannot lock the screen"
         );
         return false;
     }
@@ -1840,12 +1840,12 @@ fn lock_session() -> bool {
         Ok(status) => {
             tracing::warn!(
                 ?status,
-                "lock-on-disconnect: open ScreenSaverEngine.app exited non-zero"
+                "lock screen: open ScreenSaverEngine.app exited non-zero"
             );
             false
         }
         Err(e) => {
-            tracing::warn!("lock-on-disconnect: failed to launch ScreenSaverEngine.app: {e}");
+            tracing::warn!("lock screen: failed to launch ScreenSaverEngine.app: {e}");
             false
         }
     }
@@ -1853,6 +1853,21 @@ fn lock_session() -> bool {
 #[cfg(not(target_os = "macos"))]
 fn lock_session() -> bool {
     false
+}
+
+/// The Mac's screen lock for access-credential sign-ins
+/// ([`access_credential::LockAtSignIn`]): [`lock_session`] to lock, the
+/// session dictionary ([`virtual_display::screen_is_locked`]) to confirm.
+struct MacScreenLock;
+
+impl access_credential::ScreenLock for MacScreenLock {
+    fn is_locked(&self) -> Option<bool> {
+        virtual_display::screen_is_locked()
+    }
+
+    fn start_lock(&self) -> bool {
+        lock_session()
+    }
 }
 
 /// Best-effort check of whether this account's "require password after
@@ -3634,8 +3649,22 @@ async fn async_main() -> Result<()> {
             args.password_file.is_some(),
             args.skip_auth,
             args.auto_unlock,
+            args.virtual_display,
         ) {
             return Err(anyhow!("{why}"));
+        }
+        // Every sign-in waits for macOS to report the screen locked
+        // (access_credential::LockAtSignIn), which with a delayed password
+        // requirement comes only after the delay.
+        if screen_lock_delay_is_immediate() == Some(false) {
+            warn!(
+                "access credential: every sign-in locks the Mac first, but this account's \
+                 \"require password after screen saver begins\" delay is not Immediately, so \
+                 macOS reports the screen locked only after the delay and sign-ins are refused \
+                 if that takes over {} s. Set it to Immediately in System Settings › Lock \
+                 Screen; macrdp does not change this setting itself.",
+                access_credential::LOCK_CONFIRM_TIMEOUT.as_secs()
+            );
         }
     }
     // Only the Keychain and a password file can change while we wait; the
@@ -4838,7 +4867,12 @@ async fn async_main() -> Result<()> {
     }));
     if let Some(current) = access_current {
         server.set_credential_validator(Some(Arc::new(
-            access_credential::AccessCredentialValidator::new(current.clone()),
+            access_credential::AccessCredentialValidator::new(
+                current.clone(),
+                Arc::new(access_credential::LockAtSignIn::new(Arc::new(
+                    MacScreenLock,
+                ))),
+            ),
         )));
         access_credential::spawn_rotation_watcher(
             username.clone(),
