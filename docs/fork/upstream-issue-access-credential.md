@@ -20,14 +20,21 @@ never had their Mac password at all.
 - macrdp generates a random secret (140 bits), shows it once, and keeps it in its own Keychain
   item (`macrdp-access`), written and read through `/usr/bin/security` like the password item. NLA
   checks it.
-- In this mode macrdp never asks for, stores or checks the Mac password. When the Mac is locked,
-  the user unlocks it at the real lock screen from the client. Someone who learns the access
-  credential gets as far as the lock screen, not into the account.
+- In this mode macrdp never asks for, stores or checks the Mac password. Every sign-in locks the
+  Mac first, and the user unlocks it at the real lock screen from the client. Someone who learns
+  the access credential gets as far as the lock screen, not into the account.
+- Lock at sign-in: once the secret checks out, the validator starts the lock screen
+  (`ScreenSaverEngine.app`, as `--lock-on-disconnect` does) and holds the connection until macOS
+  reports the screen locked, so nothing of the desktop reaches the client first. That covers a Mac
+  left unlocked, a restart, and a takeover of a live session. A Mac not confirmed locked within
+  5 s refuses the connection; a wrong secret never locks anything.
 - `macrdp credential rotate|status|show-username`. A rotation applies within about 2 s with no
   restart (the server watches a stamp file; it never polls the Keychain), and a
   `CredentialValidator` stops a rotated-out secret from taking over a live session.
-- `--auto-unlock`, `--password`, `--password-file` and `--skip-auth` are refused in this mode, with
-  an error naming the setting (auto-unlock needs the Mac password).
+- `--auto-unlock`, `--password`, `--password-file`, `--skip-auth` and `--virtual-display` (with the
+  modes built on it) are refused in this mode, with an error naming the setting. Auto-unlock needs
+  the Mac password; with a virtual display the lock screen can stay on the Mac's own screen, out
+  of the client's sight.
 - Controller: Connection gets a "RDP clients sign in with" picker. In this mode the first Start
   creates the credential instead of asking for the password, and "New Access Credential…" shows a
   new one once.
@@ -36,10 +43,14 @@ never had their Mac password at all.
 
 **How it fits.** Off by default, and unchanged when off. One new module
 (`src/access_credential.rs`), using IronRDP's existing `CredentialValidator`, so no IronRDP change.
-It pairs with `--lock-on-disconnect` and Blank (lockable): the Mac locks when you leave, and you
-unlock it at the lock screen when you return. Related to #237, but it stands on its own.
+Locking reuses the `--lock-on-disconnect` helper and the existing lock-state check. Related to
+#237, but it stands on its own.
 
 **Trade-offs, stated in the docs.**
+- The Mac password is typed at the lock screen on every new connection, and the Mac must require
+  it immediately after the screen saver begins; otherwise sign-ins are refused (startup warns).
+- Virtual-display modes aren't available yet, so neither is `--lock-on-disconnect`. They could be
+  allowed mode by mode once the lock screen is shown to reach the client in each.
 - Clients must delegate credentials, as standard CredSSP does. A client in Restricted Admin or
   Remote Credential Guard mode is refused.
 - After a rotation, the new secret can't take over a session that began before it until that
@@ -50,11 +61,12 @@ unlock it at the lock screen when you return. Related to #237, but it stands on 
   keyboard.
 
 **Where it stands.** Implemented on a branch, rebased on v0.17.0: fmt, clippy and tests pass
-(`--locked`), including NLA rotation and takeover tests. Tested live on macOS 27.2.1 (Apple
+(`--locked`), including NLA rotation and takeover tests and the lock gate against a stand-in
+Mac. Tested live on macOS 27.2.1 (Apple
 silicon), from a client on the LAN: signing in with FreeRDP 3.33, mstsc on Windows 11 and Windows
 App for Android; locking during a session and unlocking at the real lock screen from Windows App
-for Android. Not yet tested: Windows App on macOS and Windows, mstsc at the lock screen, and macOS
-versions before 27.
+for Android. Not yet tested: lock at sign-in on a real Mac (it was added after those tests), Windows App
+on macOS and Windows, mstsc at the lock screen, and macOS versions before 27.
 
 **Questions.**
 1. Is this something you'd take?
